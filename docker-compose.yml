@@ -1,0 +1,26 @@
+services:
+  connectors-host:
+    build:
+      context: ..
+      dockerfile: ledge9-public-connectors/Dockerfile
+    ports:
+      - "${CONNECTOR_PORT:-8080}:8080"
+    volumes:
+      - connector-state:/data
+      - ${CONNECTOR_MANIFEST_FILE:-./connectors.json}:/etc/ledge9/connectors.json:ro
+    environment:
+      CONNECTOR_HOST: 0.0.0.0
+      CONNECTOR_PORT: 8080
+      CONNECTOR_AUTH_TOKEN: ${CONNECTOR_AUTH_TOKEN:?required}
+      CONNECTOR_STATE_FILE: /data/gmail-connections.json
+      CONNECTOR_MANIFEST_FILE: /etc/ledge9/connectors.json
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  connector-state:

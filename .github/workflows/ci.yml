@@ -1,0 +1,30 @@
+name: Rust CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ledge9-public-connectors
+      - uses: actions/checkout@v4
+        with:
+          repository: ledge9-team/ledge9-connector-sdk
+          ref: main
+          path: ledge9-connector-sdk
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        working-directory: ledge9-public-connectors
+        run: cargo fmt --all --check
+      - name: Run tests
+        working-directory: ledge9-public-connectors
+        run: cargo test --all-targets --locked
+      - name: Clippy
+        working-directory: ledge9-public-connectors
+        run: cargo clippy --all-targets --locked -- -D warnings
