@@ -1,0 +1,7 @@
+schema_version: v1
+connector_id: calendar
+name: Google Calendar
+auth_mode: oauth2_user
+capabilities:
+  - calendar:create_event
+  - calendar:cancel_event
