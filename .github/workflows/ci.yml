@@ -13,7 +13,7 @@ jobs:
           path: ledge9-public-connectors
       - uses: actions/checkout@v4
         with:
-          repository: ledge9-team/ledge9-connector-sdk
+          repository: stovo-team/ledge9-connector-sdk
           ref: main
           path: ledge9-connector-sdk
       - uses: dtolnay/rust-toolchain@stable
