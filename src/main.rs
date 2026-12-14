@@ -1,6 +1,6 @@
-use std::{env, path::PathBuf, sync::Arc};
 use ledge9_connector_sdk::{ConnectorHost, OutboundConnector, outbound_router};
 use ledge9_public_connectors::{gmail::GmailConnector, google_calendar::GoogleCalendarOutbound};
+use std::{env, path::PathBuf, sync::Arc};
 use tokio::net::TcpListener;
 
 #[tokio::main]
