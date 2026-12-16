@@ -29,7 +29,9 @@ const COMPOSE: &str = "https://www.googleapis.com/auth/gmail.compose";
 const SEND: &str = "https://www.googleapis.com/auth/gmail.send";
 const MAX_TEXT_CHARS: usize = 200_000;
 const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
-const GMAIL_REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+// Gmail documents 6,000 user quota units/minute; target 80% to leave headroom.
+const GMAIL_QUOTA_UNITS_PER_MINUTE: u64 = 4_800;
+const GMAIL_MIN_REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const MAX_RETRY_AFTER_SECS: u64 = 300;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -92,11 +94,18 @@ struct BackfillCursor {
     page: String,
     fence: String,
 }
-#[derive(Clone, Copy)]
-enum SnapshotMode {
-    InitialBackfill,
-    ContinuedBackfill,
-    Current,
+fn gmail_request_interval(quota_units: u64) -> std::time::Duration {
+    let interval_ms = quota_units
+        .saturating_mul(60_000)
+        .div_ceil(GMAIL_QUOTA_UNITS_PER_MINUTE);
+    GMAIL_MIN_REQUEST_INTERVAL.max(std::time::Duration::from_millis(interval_ms))
+}
+
+fn gmail_rate_limit_key(config: &GmailConnection) -> (String, String) {
+    (
+        "gmail.googleapis.com".to_owned(),
+        config.email_address.to_ascii_lowercase(),
+    )
 }
 type Connections = HashMap<(String, String), GmailConnection>;
 
@@ -215,8 +224,9 @@ impl GmailConnector {
         self.persist_refreshed_connection(config.clone()).await?;
         Ok(config)
     }
-    async fn wait_for_api_slot(&self, config: &GmailConnection) {
-        let key = (config.tenant_id.clone(), config.connection_id.clone());
+    async fn wait_for_api_slot(&self, config: &GmailConnection, quota_units: u64) {
+        let key = gmail_rate_limit_key(config);
+        let interval = gmail_request_interval(quota_units);
         loop {
             let ready_at = {
                 let mut gates = self.request_gates.lock().await;
@@ -228,7 +238,7 @@ impl GmailConnector {
                 });
                 let ready_at = gate.next_request_at.max(gate.cooldown_until);
                 if ready_at <= now {
-                    gate.next_request_at = now + GMAIL_REQUEST_INTERVAL;
+                    gate.next_request_at = now + interval;
                     return;
                 }
                 ready_at
@@ -237,7 +247,7 @@ impl GmailConnector {
         }
     }
     async fn defer_api_requests(&self, config: &GmailConnection, delay: std::time::Duration) {
-        let key = (config.tenant_id.clone(), config.connection_id.clone());
+        let key = gmail_rate_limit_key(config);
         let mut gates = self.request_gates.lock().await;
         let now = Instant::now();
         let gate = gates.entry(key).or_insert(RequestGate {
@@ -253,6 +263,7 @@ impl GmailConnector {
         path: &str,
         query: &[(&str, String)],
         body: Option<Value>,
+        quota_units: u64,
     ) -> Result<Value, ConnectorError> {
         let mut config = self.token(config.clone()).await?;
         let url = format!(
@@ -268,7 +279,7 @@ impl GmailConnector {
             if let Some(payload) = &body {
                 req = req.json(payload)
             }
-            self.wait_for_api_slot(&config).await;
+            self.wait_for_api_slot(&config, quota_units).await;
             let res = match req.send().await {
                 Ok(response) => response,
                 Err(_) if attempt < 2 => {
@@ -369,19 +380,26 @@ impl GmailConnector {
         c: &GmailConnection,
         page: Option<&str>,
         limit: u32,
-    ) -> Result<(Vec<String>, Option<String>), ConnectorError> {
+    ) -> Result<(Vec<(String, String)>, Option<String>), ConnectorError> {
         self.require_scope(c, READ).await?;
         let mut q = vec![("maxResults", limit.clamp(1, 500).to_string())];
         if let Some(p) = page {
             q.push(("pageToken", p.into()))
         }
-        let v = self.request(c, Method::GET, "messages", &q, None).await?;
+        let v = self.request(c, Method::GET, "messages", &q, None, 5).await?;
         Ok((
             v["messages"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|x| x["id"].as_str().map(str::to_owned))
+                .filter_map(|x| {
+                    let id = x["id"].as_str()?;
+                    let thread_id = x["threadId"]
+                        .as_str()
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or(id);
+                    Some((id.to_owned(), thread_id.to_owned()))
+                })
                 .collect(),
             v["nextPageToken"].as_str().map(str::to_owned),
         ))
@@ -395,27 +413,13 @@ impl GmailConnector {
                 &format!("messages/{id}"),
                 &[("format", "full".into())],
                 None,
+                60,
             )
             .await?;
         parse_message(&v)
     }
-    fn snapshot_for(
-        &self,
-        c: &GmailConnection,
-        m: Message,
-        mode: SnapshotMode,
-    ) -> ResourceSnapshot {
-        let metadata = match mode {
-            SnapshotMode::InitialBackfill => {
-                json!({"thread_id":m.thread,"subject":m.subject,"from":m.sender,"to":m.to,"cc":m.cc,"labels":m.labels,"attachments_count":m.attachments.len(),"attachments":m.attachments,"snippet":m.snippet,"container_id":format!("thread_{}",m.thread)})
-            }
-            SnapshotMode::ContinuedBackfill => {
-                json!({"thread_id":m.thread,"subject":m.subject,"from":m.sender,"to":m.to,"labels":m.labels,"attachments_count":m.attachments.len(),"container_id":format!("thread_{}",m.thread)})
-            }
-            SnapshotMode::Current => {
-                json!({"thread_id":m.thread,"subject":m.subject,"from":m.sender,"to":m.to,"cc":m.cc,"labels":m.labels,"attachments":m.attachments,"container_id":format!("thread_{}",m.thread)})
-            }
-        };
+    fn snapshot_for(&self, c: &GmailConnection, m: Message) -> ResourceSnapshot {
+        let metadata = json!({"thread_id":m.thread,"subject":m.subject,"from":m.sender,"to":m.to,"cc":m.cc,"labels":m.labels,"attachments":m.attachments,"container_id":format!("thread_{}",m.thread)});
         ResourceSnapshot {
             tenant_id: c.tenant_id.clone(),
             connection_id: c.connection_id.clone(),
@@ -426,6 +430,30 @@ impl GmailConnector {
             observed_at: m.date,
             content: m.body,
             metadata,
+        }
+    }
+    fn backfill_reference_snapshot(
+        &self,
+        c: &GmailConnection,
+        message_id: &str,
+        thread_id: &str,
+        revision_id: &str,
+    ) -> ResourceSnapshot {
+        let thread_id = if thread_id.is_empty() {
+            message_id
+        } else {
+            thread_id
+        };
+        ResourceSnapshot {
+            tenant_id: c.tenant_id.clone(),
+            connection_id: c.connection_id.clone(),
+            resource_id: format!("msg_{message_id}"),
+            revision_id: revision_id.to_owned(),
+            content_revision_id: revision_id.to_owned(),
+            metadata_revision_id: revision_id.to_owned(),
+            observed_at: Utc::now(),
+            content: String::new(),
+            metadata: json!({"container_id": format!("thread_{thread_id}")}),
         }
     }
     async fn history(
@@ -442,7 +470,7 @@ impl GmailConnector {
         if let Some(p) = &cursor.page {
             q.push(("pageToken", p.clone()))
         }
-        let v = self.request(c, Method::GET, "history", &q, None).await?;
+        let v = self.request(c, Method::GET, "history", &q, None, 2).await?;
         let current = v["historyId"]
             .as_str()
             .unwrap_or(&cursor.history)
@@ -508,17 +536,18 @@ impl Connector for GmailConnector {
     ) -> Result<BackfillResponse, ConnectorError> {
         let c = self.config(Some(t), Some(cid)).await?;
         self.require_scope(&c, READ).await?;
-        let fence = self.request(&c, Method::GET, "profile", &[], None).await?["historyId"]
+        let fence = self.request(&c, Method::GET, "profile", &[], None, 1).await?["historyId"]
             .as_str()
             .ok_or_else(|| ConnectorError::internal("Gmail profile missing historyId"))?
             .to_owned();
         let (ids, next) = self.page_ids(&c, None, size).await?;
         let mut snapshots = Vec::new();
-        for id in ids {
-            snapshots.push(self.snapshot_for(
+        for (id, thread_id) in ids {
+            snapshots.push(self.backfill_reference_snapshot(
                 &c,
-                self.get_message(&c, &id).await?,
-                SnapshotMode::InitialBackfill,
+                &id,
+                &thread_id,
+                &fence,
             ))
         }
         Ok(BackfillResponse {
@@ -550,11 +579,12 @@ impl Connector for GmailConnector {
         let c = self.config(t, cid).await?;
         let (ids, next) = self.page_ids(&c, Some(&position.page), size).await?;
         let mut snapshots = Vec::new();
-        for id in ids {
-            snapshots.push(self.snapshot_for(
+        for (id, thread_id) in ids {
+            snapshots.push(self.backfill_reference_snapshot(
                 &c,
-                self.get_message(&c, &id).await?,
-                SnapshotMode::ContinuedBackfill,
+                &id,
+                &thread_id,
+                &position.fence,
             ))
         }
         Ok(BackfillResponse {
@@ -643,13 +673,17 @@ impl Connector for GmailConnector {
     async fn snapshot(
         &self,
         r: &str,
-        _rev: &str,
+        rev: &str,
         t: Option<&str>,
         cid: Option<&str>,
     ) -> Result<ResourceSnapshot, ConnectorError> {
         let c = self.config(t, cid).await?;
         let id = r.strip_prefix("msg_").unwrap_or(r);
-        Ok(self.snapshot_for(&c, self.get_message(&c, id).await?, SnapshotMode::Current))
+        let mut snapshot = self.snapshot_for(&c, self.get_message(&c, id).await?);
+        snapshot.revision_id = rev.to_owned();
+        snapshot.content_revision_id = rev.to_owned();
+        snapshot.metadata_revision_id = rev.to_owned();
+        Ok(snapshot)
     }
     async fn authorize(
         &self,
@@ -806,6 +840,7 @@ impl Connector for GmailConnector {
                         "drafts",
                         &[],
                         Some(json!({"message":message})),
+                        10,
                     )
                     .await?;
                 return Ok(
@@ -831,7 +866,7 @@ impl Connector for GmailConnector {
                 payload["threadId"] = json!(thread)
             }
             let result = self
-                .request(&config, Method::POST, "messages/send", &[], Some(payload))
+                .request(&config, Method::POST, "messages/send", &[], Some(payload), 100)
                 .await?;
             self.sent_keys.write().await.insert(key.to_owned());
             return Ok(
@@ -1094,15 +1129,15 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         tokio::join!(
-            connector.wait_for_api_slot(&config),
-            connector.wait_for_api_slot(&config)
+            connector.wait_for_api_slot(&config, 60),
+            connector.wait_for_api_slot(&config, 60)
         );
-        assert!(started.elapsed() >= GMAIL_REQUEST_INTERVAL);
+        assert!(started.elapsed() >= gmail_request_interval(60));
 
         let cooldown = std::time::Duration::from_millis(150);
         connector.defer_api_requests(&config, cooldown).await;
         let started = tokio::time::Instant::now();
-        connector.wait_for_api_slot(&config).await;
+        connector.wait_for_api_slot(&config, 1).await;
         assert!(started.elapsed() >= cooldown);
     }
 }
