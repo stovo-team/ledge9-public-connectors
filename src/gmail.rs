@@ -34,6 +34,58 @@ const GMAIL_QUOTA_UNITS_PER_MINUTE: u64 = 4_800;
 const GMAIL_MIN_REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const MAX_RETRY_AFTER_SECS: u64 = 300;
 
+fn gmail_api_operation(path: &str) -> &'static str {
+    let mut segments = path.split('/');
+    match (segments.next().unwrap_or_default(), segments.next()) {
+        ("messages", Some(_)) => "messages.get",
+        ("messages", None) => "messages.list",
+        ("history", _) => "history.list",
+        ("threads", Some(_)) => "threads.get",
+        ("threads", None) => "threads.list",
+        ("drafts", Some(_)) => "drafts.get",
+        ("drafts", None) => "drafts.list",
+        ("labels", _) => "labels.list",
+        _ => "other",
+    }
+}
+
+fn safe_provider_label(value: &str) -> Option<&str> {
+    (!value.is_empty()
+        && value.len() <= 80
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')))
+    .then_some(value)
+}
+
+fn format_gmail_upstream_rate_limit_log(
+    method: &Method,
+    path: &str,
+    upstream_status: StatusCode,
+    payload: &Value,
+    retry_after_seconds: u64,
+    attempt: usize,
+    retrying: bool,
+) -> Value {
+    let error = &payload["error"];
+    let provider_error_status = error["status"].as_str().and_then(safe_provider_label);
+    let provider_error_reason = error["errors"][0]["reason"]
+        .as_str()
+        .and_then(safe_provider_label);
+    json!({
+        "event": "gmail_upstream_rate_limited",
+        "method": method.as_str(),
+        "operation": gmail_api_operation(path),
+        "upstream_http_status": upstream_status.as_u16(),
+        "upstream_error_code": error["code"].as_i64(),
+        "upstream_error_status": provider_error_status,
+        "upstream_error_reason": provider_error_reason,
+        "retry_after_seconds": retry_after_seconds,
+        "attempt": attempt,
+        "retrying": retrying,
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GmailConnection {
     pub tenant_id: String,
@@ -65,7 +117,6 @@ struct Message {
     thread: String,
     history: String,
     labels: Vec<String>,
-    snippet: String,
     subject: String,
     sender: String,
     to: Vec<String>,
@@ -289,9 +340,37 @@ impl GmailConnector {
                 }
                 Err(_) => return Err(ConnectorError::internal("Gmail API transport failure")),
             };
-            if res.status() == StatusCode::TOO_MANY_REQUESTS
-                || res.status() == StatusCode::SERVICE_UNAVAILABLE
-            {
+            let upstream_status = res.status();
+            if upstream_status == StatusCode::TOO_MANY_REQUESTS {
+                let retry_after_seconds = res
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(1u64 << attempt)
+                    .clamp(1, MAX_RETRY_AFTER_SECS);
+                let payload = res.json::<Value>().await.unwrap_or(Value::Null);
+                let delay = std::time::Duration::from_secs(retry_after_seconds);
+                self.defer_api_requests(&config, delay).await;
+                eprintln!(
+                    "{}",
+                    format_gmail_upstream_rate_limit_log(
+                        &method,
+                        path,
+                        upstream_status,
+                        &payload,
+                        retry_after_seconds,
+                        attempt + 1,
+                        attempt < 2,
+                    )
+                );
+                if attempt < 2 {
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(ConnectorError::new(429, "Gmail API returned HTTP 429"));
+            }
+            if upstream_status == StatusCode::SERVICE_UNAVAILABLE {
                 let delay = res
                     .headers()
                     .get("Retry-After")
@@ -343,6 +422,18 @@ impl GmailConnector {
                         .parse::<u64>()
                         .unwrap_or(60)
                         .clamp(1, MAX_RETRY_AFTER_SECS);
+                    eprintln!(
+                        "{}",
+                        format_gmail_upstream_rate_limit_log(
+                            &method,
+                            path,
+                            StatusCode::FORBIDDEN,
+                            &payload,
+                            delay,
+                            attempt + 1,
+                            false,
+                        )
+                    );
                     self.defer_api_requests(&config, std::time::Duration::from_secs(delay))
                         .await;
                     return Err(ConnectorError::new(
@@ -386,7 +477,9 @@ impl GmailConnector {
         if let Some(p) = page {
             q.push(("pageToken", p.into()))
         }
-        let v = self.request(c, Method::GET, "messages", &q, None, 5).await?;
+        let v = self
+            .request(c, Method::GET, "messages", &q, None, 5)
+            .await?;
         Ok((
             v["messages"]
                 .as_array()
@@ -536,19 +629,16 @@ impl Connector for GmailConnector {
     ) -> Result<BackfillResponse, ConnectorError> {
         let c = self.config(Some(t), Some(cid)).await?;
         self.require_scope(&c, READ).await?;
-        let fence = self.request(&c, Method::GET, "profile", &[], None, 1).await?["historyId"]
+        let fence = self
+            .request(&c, Method::GET, "profile", &[], None, 1)
+            .await?["historyId"]
             .as_str()
             .ok_or_else(|| ConnectorError::internal("Gmail profile missing historyId"))?
             .to_owned();
         let (ids, next) = self.page_ids(&c, None, size).await?;
         let mut snapshots = Vec::new();
         for (id, thread_id) in ids {
-            snapshots.push(self.backfill_reference_snapshot(
-                &c,
-                &id,
-                &thread_id,
-                &fence,
-            ))
+            snapshots.push(self.backfill_reference_snapshot(&c, &id, &thread_id, &fence))
         }
         Ok(BackfillResponse {
             snapshots,
@@ -580,12 +670,7 @@ impl Connector for GmailConnector {
         let (ids, next) = self.page_ids(&c, Some(&position.page), size).await?;
         let mut snapshots = Vec::new();
         for (id, thread_id) in ids {
-            snapshots.push(self.backfill_reference_snapshot(
-                &c,
-                &id,
-                &thread_id,
-                &position.fence,
-            ))
+            snapshots.push(self.backfill_reference_snapshot(&c, &id, &thread_id, &position.fence))
         }
         Ok(BackfillResponse {
             snapshots,
@@ -866,7 +951,14 @@ impl Connector for GmailConnector {
                 payload["threadId"] = json!(thread)
             }
             let result = self
-                .request(&config, Method::POST, "messages/send", &[], Some(payload), 100)
+                .request(
+                    &config,
+                    Method::POST,
+                    "messages/send",
+                    &[],
+                    Some(payload),
+                    100,
+                )
                 .await?;
             self.sent_keys.write().await.insert(key.to_owned());
             return Ok(
@@ -941,7 +1033,6 @@ fn parse_message(v: &Value) -> Result<Message, ConnectorError> {
             .flatten()
             .filter_map(|x| x.as_str().map(str::to_owned))
             .collect(),
-        snippet,
         subject,
         sender,
         to,
@@ -1003,6 +1094,70 @@ fn strip_html(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_rate_limit_log_identifies_gmail_operation_and_quota_reason() {
+        let payload = json!({
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "errors": [{"reason": "userRateLimitExceeded", "message": "private details"}]
+            }
+        });
+        let log = format_gmail_upstream_rate_limit_log(
+            &Method::GET,
+            "messages/private-message-id",
+            StatusCode::FORBIDDEN,
+            &payload,
+            60,
+            3,
+            false,
+        );
+        let serialized = log.to_string();
+
+        assert_eq!(log["event"], "gmail_upstream_rate_limited");
+        assert_eq!(log["operation"], "messages.get");
+        assert_eq!(log["upstream_http_status"], 403);
+        assert_eq!(log["upstream_error_code"], 403);
+        assert_eq!(log["upstream_error_status"], "PERMISSION_DENIED");
+        assert_eq!(log["upstream_error_reason"], "userRateLimitExceeded");
+        assert_eq!(log["retry_after_seconds"], 60);
+        assert!(!serialized.contains("private-message-id"));
+        assert!(!serialized.contains("private details"));
+    }
+
+    #[test]
+    fn upstream_429_log_includes_status_and_retry_attempt() {
+        let payload = json!({
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "errors": [{"reason": "rateLimitExceeded"}]
+            }
+        });
+        let log = format_gmail_upstream_rate_limit_log(
+            &Method::GET,
+            "messages",
+            StatusCode::TOO_MANY_REQUESTS,
+            &payload,
+            60,
+            2,
+            false,
+        );
+
+        assert_eq!(log["operation"], "messages.list");
+        assert_eq!(log["upstream_http_status"], 429);
+        assert_eq!(log["upstream_error_reason"], "rateLimitExceeded");
+        assert_eq!(log["retry_after_seconds"], 60);
+        assert_eq!(log["attempt"], 2);
+        assert_eq!(log["retrying"], false);
+    }
+
+    #[test]
+    fn gmail_api_operation_distinguishes_list_from_get_without_logging_ids() {
+        assert_eq!(gmail_api_operation("messages"), "messages.list");
+        assert_eq!(gmail_api_operation("messages/message-id"), "messages.get");
+    }
 
     fn test_connection() -> GmailConnection {
         GmailConnection {
